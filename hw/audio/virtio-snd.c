@@ -467,6 +467,11 @@ static uint32_t virtio_snd_pcm_prepare(VirtIOSound *s, uint32_t stream_id)
     stream->positions[1] = VIRTIO_SND_CHMAP_FR;
     stream->as = as;
 
+    /*
+     * New software voices already have unity gain. PCM_PREPARE is not
+     * a mixer control. Setting host volume here would override the user's
+     * choices and can precede assignment of a PulseAudio stream index.
+     */
     if (stream->info.direction == VIRTIO_SND_D_OUTPUT) {
         stream->voice.out = audio_be_open_out(s->audio_be,
                                          stream->voice.out,
@@ -474,7 +479,6 @@ static uint32_t virtio_snd_pcm_prepare(VirtIOSound *s, uint32_t stream_id)
                                          stream,
                                          virtio_snd_pcm_out_cb,
                                          &as);
-        audio_be_set_volume_out_lr(s->audio_be, stream->voice.out, 0, 255, 255);
     } else {
         stream->voice.in = audio_be_open_in(s->audio_be,
                                         stream->voice.in,
@@ -482,7 +486,6 @@ static uint32_t virtio_snd_pcm_prepare(VirtIOSound *s, uint32_t stream_id)
                                         stream,
                                         virtio_snd_pcm_in_cb,
                                         &as);
-        audio_be_set_volume_in_lr(s->audio_be, stream->voice.in, 0, 255, 255);
     }
 
     return cpu_to_le32(VIRTIO_SND_S_OK);
@@ -1364,6 +1367,32 @@ static void virtio_snd_unrealize(DeviceState *dev)
 }
 
 
+/*
+ * The transport resets the virtqueues immediately after this callback.
+ * A guest driver can disappear without PCM_STOP or PCM_RELEASE. Drop its
+ * descriptors here, before a new driver can program the queues. In contrast
+ * to PCM_RELEASE, reset must not publish completions or interrupt the guest.
+ */
+static void virtio_snd_pcm_reset(VirtIOSoundPCMStream *stream)
+{
+    VirtIOSoundPCMBuffer *buffer;
+
+    WITH_QEMU_LOCK_GUARD(&stream->queue_mutex) {
+        stream->active = false;
+        stream->latency_bytes = 0;
+        while ((buffer = QSIMPLEQ_FIRST(&stream->queue))) {
+            QSIMPLEQ_REMOVE_HEAD(&stream->queue, entry);
+            virtqueue_detach_element(buffer->vq, buffer->elem, 0);
+            virtio_snd_pcm_buffer_free(buffer);
+        }
+    }
+    if (stream->info.direction == VIRTIO_SND_D_OUTPUT) {
+        audio_be_set_active_out(stream->s->audio_be, stream->voice.out, false);
+    } else {
+        audio_be_set_active_in(stream->s->audio_be, stream->voice.in, false);
+    }
+}
+
 static void virtio_snd_reset(VirtIODevice *vdev)
 {
     VirtIOSound *vsnd = VIRTIO_SND(vdev);
@@ -1380,7 +1409,13 @@ static void virtio_snd_reset(VirtIODevice *vdev)
         while (!QTAILQ_EMPTY(&vsnd->cmdq)) {
             cmd = QTAILQ_FIRST(&vsnd->cmdq);
             QTAILQ_REMOVE(&vsnd->cmdq, cmd, next);
+            virtqueue_detach_element(cmd->vq, cmd->elem, 0);
             virtio_snd_ctrl_cmd_free(cmd);
+        }
+    }
+    for (uint32_t i = 0; i < vsnd->snd_conf.streams; i++) {
+        if (vsnd->pcm.streams[i]) {
+            virtio_snd_pcm_reset(vsnd->pcm.streams[i]);
         }
     }
 }
